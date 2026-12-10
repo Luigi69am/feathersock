@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Feathersock v1.1.0 — A featherweight Shadowsocks server with a web admin panel.
+Feathersock v1.0.0 — A featherweight Shadowsocks server with a web admin panel.
 
 Features:
   • Shadowsocks AEAD (AES-256-GCM / ChaCha20-Poly1305)
@@ -9,7 +9,7 @@ Features:
   • Per-user quota, expiry, enable/disable
   • Web admin panel + subscription endpoint
   • Per-user public status page (/u/<token>) with config, remaining quota & time
-  • Admin panel: renew user days/quota in one click (English UI)
+  • Admin panel: renew user days/quota in one click
   • Optional UDP relay
   • Optional uvloop + aiofastnet acceleration
 
@@ -980,26 +980,26 @@ def user_page_html(u, token):
     exp = u["expires_at"]
 
     if is_expired(u):
-        status_html = '<span class="badge off">منقضی شده</span>'
+        status_html = '<span class="badge off">Expired</span>'
     elif not u["enabled"]:
-        status_html = '<span class="badge off">غیرفعال</span>'
+        status_html = '<span class="badge off">Disabled</span>'
     elif q > 0 and used >= q:
-        status_html = '<span class="badge over">اتمام حجم</span>'
+        status_html = '<span class="badge over">Over Quota</span>'
     else:
-        status_html = '<span class="badge on">فعال</span>'
+        status_html = '<span class="badge on">Active</span>'
 
     if exp:
         secs_left = max(0, exp - now())
         days_left = secs_left // 86400
         hours_left = (secs_left % 86400) // 3600
-        time_left = ("منقضی شده" if secs_left <= 0
-                     else f"{days_left} روز و {hours_left} ساعت")
+        time_left = ("Expired" if secs_left <= 0
+                     else f"{days_left}d {hours_left}h")
         exp_str = fmt_time(exp)
     else:
-        time_left = "نامحدود"
+        time_left = "Unlimited"
         exp_str = "—"
 
-    remaining_str = "نامحدود" if remaining is None else fmt_bytes(remaining)
+    remaining_str = "Unlimited" if remaining is None else fmt_bytes(remaining)
 
     if q > 0:
         pct = min(100, int(used * 100 / q))
@@ -1007,33 +1007,33 @@ def user_page_html(u, token):
         bar = (f'<div style="background:#0f0f13;height:12px;border-radius:6px;'
                f'overflow:hidden;margin:.75rem 0"><div style="width:{pct}%;'
                f'height:100%;background:{color}"></div></div>')
-        usage_line = (f'{fmt_bytes(used)} از {fmt_bytes(q)} '
-                      f'({pct}% مصرف شده) — باقی‌مانده: <b>{fmt_bytes(remaining)}</b>')
+        usage_line = (f'{fmt_bytes(used)} of {fmt_bytes(q)} '
+                      f'({pct}% used) — Remaining: <b>{fmt_bytes(remaining)}</b>')
     else:
         bar = ""
-        usage_line = f'{fmt_bytes(used)} مصرف شده (حجم نامحدود)'
+        usage_line = f'{fmt_bytes(used)} used (Unlimited quota)'
 
     sub_url = f"http://{CONFIG['public_host']}:{CONFIG['sub_port']}/u/{token}/sub"
-    head = DASH_HEAD.replace("<html>", '<html dir="rtl" lang="fa">', 1)
+    head = DASH_HEAD.replace("<html>", '<html lang="en">', 1)
 
     return head + f'''<div class="header">
     <h1>🪶 {html.escape(u["name"])}</h1>
     <span>{status_html}</span>
     </div>
-    <div class="card"><h3>وضعیت حساب</h3>
+    <div class="card"><h3>Account Status</h3>
     {bar}
     <p style="color:#bbb;font-size:.9rem">{usage_line}</p>
-    <div class="stat"><b>حجم باقی‌مانده</b><span>{remaining_str}</span></div>
-    <div class="stat"><b>زمان باقی‌مانده</b><span>{time_left}</span></div>
-    <div class="stat"><b>تاریخ انقضا</b><span>{exp_str}</span></div>
+    <div class="stat"><b>Remaining Quota</b><span>{remaining_str}</span></div>
+    <div class="stat"><b>Time Left</b><span>{time_left}</span></div>
+    <div class="stat"><b>Expiry Date</b><span>{exp_str}</span></div>
     </div>
-    <div class="card"><h3>کانفیگ اتصال</h3>
+    <div class="card"><h3>Connection Config</h3>
     <textarea readonly onclick="this.select()" style="height:60px">{html.escape(link)}</textarea>
-    <p style="color:#888;font-size:.8rem">این لینک را کپی کرده و در کلاینت Shadowsocks خود وارد کنید.</p>
+    <p style="color:#888;font-size:.8rem">Copy this link and paste it into your Shadowsocks client.</p>
     </div>
-    <div class="card"><h3>لینک اشتراک اختصاصی</h3>
+    <div class="card"><h3>Dedicated Subscription Link</h3>
     <code style="word-break:break-all">{html.escape(sub_url)}</code>
-    <p style="color:#888;font-size:.8rem">با هر بار بازکردن این صفحه، آمار به‌روز نمایش داده می‌شود.</p>
+    <p style="color:#888;font-size:.8rem">Stats are updated every time you open this page.</p>
     </div>
     </body></html>'''
 
@@ -1091,7 +1091,7 @@ def dashboard_html():
           <form method="POST" action="/reset/{uid}" style="display:inline"
           onsubmit="return confirm('Reset?')"><button style="padding:.2rem .4rem;font-size:.75rem">Reset</button></form> ·
           <form method="POST" action="/toggle/{uid}" style="display:inline">
-          <button style="padding:.2rem .4rem;font-size:.75rem">{"Off" if u["enabled"] else "On"}</button></form> ·
+          <button style="padding:.2rem .4rem;font-size:.75rem">{"Disable" if u["enabled"] else "Enable"}</button></form> ·
           <form method="POST" action="/delete/{uid}" style="display:inline"
           onsubmit="return confirm('Delete?')"><button class="danger" style="padding:.2rem .4rem;font-size:.75rem">Del</button></form>
           <form method="POST" action="/renew/{uid}" class="renew-form"
@@ -1119,16 +1119,16 @@ def config_html(u):
     <div class="card"><h3>Link</h3>
     <textarea readonly onclick="this.select()">{link}</textarea>
     <p style="color:#888;font-size:.85rem">Pass: <code>{html.escape(u["password"])}</code></p></div>
-    <div class="card"><h3>Renew</h3>
+    <div class="card"><h3>Renew User</h3>
     <form method="POST" action="/renew/{uid}" class="row"
           onsubmit="return confirm('Renew this user?')">
       <label>Days <input name="add_days" type="number" min="0" value="30" style="width:80px"></label>
-      <label>GB <input name="add_gb" type="number" min="0" step="0.1" value="0" style="width:80px"></label>
+      <label>Gigabytes <input name="add_gb" type="number" min="0" step="0.1" value="0" style="width:80px"></label>
       <button class="renew">Renew</button>
     </form>
     <p style="color:#888;font-size:.8rem">
-      If the user's quota or time is <b>unlimited (0)</b>, renew is skipped.
-      To convert unlimited to limited, create a new user or delete + recreate.
+      If the user's quota or time is <b>Unlimited (0)</b>, renewal will not apply.
+      To change from unlimited to limited, create a new user or delete and recreate.
     </p>
     </div>
     <div class="card"><h3>Per-user page</h3>
