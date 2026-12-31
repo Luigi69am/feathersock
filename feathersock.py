@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Feathersock v1.0.0 — A featherweight Shadowsocks server with a web admin panel.
+Feathersock v1.1.0 — A featherweight Shadowsocks server with a web admin panel.
 
 Features:
   • Shadowsocks AEAD (AES-256-GCM / ChaCha20-Poly1305)
   • Multi-IP fallback with fast DNS (all A records)
   • TLS-style fragmentation of first 8KB to bypass DPI
   • Per-user quota, expiry, enable/disable
+  • Per-user upload/download speed limit (kbps, 0 = unlimited)
   • Web admin panel + subscription endpoint
   • Per-user public status page (/u/<token>) with config, remaining quota & time
   • Admin panel: renew user days/quota in one click
@@ -283,6 +284,53 @@ def _enc(s):
 
 def _dec(s):
     return urllib.parse.unquote(s)
+
+# =============================================================
+# Speed limiting: token bucket per user per direction
+# =============================================================
+class TokenBucket:
+    def __init__(self, rate):
+        self.rate = rate
+        self.tokens = float(rate)
+        self.last = time.monotonic()
+        self.lock = asyncio.Lock()
+
+    async def consume(self, n):
+        if self.rate <= 0:
+            return
+        async with self.lock:
+            while True:
+                now = time.monotonic()
+                elapsed = now - self.last
+                self.last = now
+                self.tokens = min(self.rate, self.tokens + elapsed * self.rate)
+                if self.tokens >= n:
+                    self.tokens -= n
+                    return
+                await asyncio.sleep((n - self.tokens) / self.rate)
+
+class UserLimiter:
+    def __init__(self, upload_kbps=0, download_kbps=0):
+        self.upload = TokenBucket(upload_kbps * 125)  # kbps → bytes/s
+        self.download = TokenBucket(download_kbps * 125)
+
+    async def consume_upload(self, n):
+        await self.upload.consume(n)
+
+    async def consume_download(self, n):
+        await self.download.consume(n)
+
+_user_limiters = {}
+
+def get_user_limiter(uid):
+    limiter = _user_limiters.get(uid)
+    if limiter is None:
+        u = _users_cache.get(uid)
+        if not u:
+            return None
+        limiter = UserLimiter(u.get("upload_kbps", 0), u.get("download_kbps", 0))
+        _user_limiters[uid] = limiter
+    return limiter
 
 # =============================================================
 # DNS: all A records, try each
@@ -663,10 +711,12 @@ def load_users():
         if not ln or ln.startswith("#"):
             continue
         parts = ln.split("|")
-        if len(parts) != 7:
+        if len(parts) < 7:
             continue
         try:
             uid = int(parts[0])
+            upload_kbps = int(parts[7]) if len(parts) > 7 else 0
+            download_kbps = int(parts[8]) if len(parts) > 8 else 0
             _users_cache[uid] = {
                 "id": uid,
                 "name": _dec(parts[1]),
@@ -676,19 +726,30 @@ def load_users():
                 "expires_at": int(parts[4]),
                 "enabled": int(parts[5]),
                 "created_at": int(parts[6]),
+                "upload_kbps": upload_kbps,
+                "download_kbps": download_kbps,
             }
         except Exception as e:
             log(f"skip: {e}")
     log(f"loaded {len(_users_cache)} users")
 
 def save_users():
-    lines = ["|".join([str(u["id"]), _enc(u["name"]), _enc(u["password"]),
-                       str(u["quota_bytes"]), str(u["expires_at"]), str(u["enabled"]),
-                       str(u["created_at"])])
-             for u in sorted(_users_cache.values(), key=lambda x: x["id"])]
+    lines = []
+    for u in sorted(_users_cache.values(), key=lambda x: x["id"]):
+        lines.append("|".join([
+            str(u["id"]),
+            _enc(u["name"]),
+            _enc(u["password"]),
+            str(u["quota_bytes"]),
+            str(u["expires_at"]),
+            str(u["enabled"]),
+            str(u["created_at"]),
+            str(u.get("upload_kbps", 0)),
+            str(u.get("download_kbps", 0)),
+        ]))
     atomic_write(CONFIG["users_file"], "\n".join(lines) + ("\n" if lines else ""))
 
-def create_user(name, password, quota_gb, days):
+def create_user(name, password, quota_gb, days, upload_kbps=0, download_kbps=0):
     for u in _users_cache.values():
         if u["name"] == name:
             raise ValueError("exists")
@@ -702,8 +763,11 @@ def create_user(name, password, quota_gb, days):
         "expires_at": now() + int(days * 86400) if days else 0,
         "enabled": 1,
         "created_at": now(),
+        "upload_kbps": int(upload_kbps),
+        "download_kbps": int(download_kbps),
     }
     _traffic_cache[uid] = 0
+    _user_limiters.pop(uid, None)
     save_users()
     save_traffic()
     log(f"created #{uid}")
@@ -713,17 +777,21 @@ def update_user(uid, **kw):
     u = _users_cache.get(uid)
     if not u:
         return
-    for k in ("name", "password", "quota_bytes", "expires_at", "enabled"):
+    for k in ("name", "password", "quota_bytes", "expires_at", "enabled",
+              "upload_kbps", "download_kbps"):
         if k in kw:
             u[k] = kw[k]
             if k == "password":
                 u["master_key"] = evp_bytes_to_key(kw[k].encode(), KEY_LEN)
+    if "upload_kbps" in kw or "download_kbps" in kw:
+        _user_limiters.pop(uid, None)
     save_users()
 
 def delete_user(uid):
     _users_cache.pop(uid, None)
     _traffic_cache.pop(uid, None)
     _traffic_pending.pop(uid, None)
+    _user_limiters.pop(uid, None)
     save_users()
     save_traffic()
 
@@ -757,13 +825,6 @@ def find_user_by_token(token):
     return None
 
 def renew_user(uid, add_days, add_gb):
-    """
-    Extend a user's expiry and/or quota.
-      - add_days > 0: if expires_at > 0, extend from max(now, expires_at);
-                      if expires_at == 0 (unlimited), skipped.
-      - add_gb   > 0: if quota_bytes > 0, add GB; if quota_bytes == 0 (unlimited), skipped.
-    Returns dict of applied changes (may be empty).
-    """
     u = get_user(uid)
     if not u:
         return {}
@@ -967,6 +1028,8 @@ def user_info_dict(u, token):
         "expires_at_iso": (datetime.fromtimestamp(exp, tz=timezone.utc).isoformat()
                            if exp else None),
         "seconds_left": secs_left,
+        "upload_kbps": u.get("upload_kbps", 0),
+        "download_kbps": u.get("download_kbps", 0),
         "ss_link": make_link(u),
         "page_url": f"http://{CONFIG['public_host']}:{CONFIG['sub_port']}/u/{token}",
         "sub_url": f"http://{CONFIG['public_host']}:{CONFIG['sub_port']}/u/{token}/sub",
@@ -984,7 +1047,7 @@ def user_page_html(u, token):
     elif not u["enabled"]:
         status_html = '<span class="badge off">Disabled</span>'
     elif q > 0 and used >= q:
-        status_html = '<span class="badge over">Over Quota</span>'
+        status_html = '<span class="badge over">Over quota</span>'
     else:
         status_html = '<span class="badge on">Active</span>'
 
@@ -993,7 +1056,7 @@ def user_page_html(u, token):
         days_left = secs_left // 86400
         hours_left = (secs_left % 86400) // 3600
         time_left = ("Expired" if secs_left <= 0
-                     else f"{days_left}d {hours_left}h")
+                     else f"{days_left} days {hours_left} hours")
         exp_str = fmt_time(exp)
     else:
         time_left = "Unlimited"
@@ -1008,32 +1071,32 @@ def user_page_html(u, token):
                f'overflow:hidden;margin:.75rem 0"><div style="width:{pct}%;'
                f'height:100%;background:{color}"></div></div>')
         usage_line = (f'{fmt_bytes(used)} of {fmt_bytes(q)} '
-                      f'({pct}% used) — Remaining: <b>{fmt_bytes(remaining)}</b>')
+                      f'({pct}% used) — remaining: <b>{fmt_bytes(remaining)}</b>')
     else:
         bar = ""
-        usage_line = f'{fmt_bytes(used)} used (Unlimited quota)'
+        usage_line = f'{fmt_bytes(used)} used (unlimited quota)'
 
     sub_url = f"http://{CONFIG['public_host']}:{CONFIG['sub_port']}/u/{token}/sub"
-    head = DASH_HEAD.replace("<html>", '<html lang="en">', 1)
 
-    return head + f'''<div class="header">
+    return DASH_HEAD + f'''<div class="header">
     <h1>🪶 {html.escape(u["name"])}</h1>
     <span>{status_html}</span>
     </div>
-    <div class="card"><h3>Account Status</h3>
+    <div class="card"><h3>Account status</h3>
     {bar}
     <p style="color:#bbb;font-size:.9rem">{usage_line}</p>
-    <div class="stat"><b>Remaining Quota</b><span>{remaining_str}</span></div>
-    <div class="stat"><b>Time Left</b><span>{time_left}</span></div>
-    <div class="stat"><b>Expiry Date</b><span>{exp_str}</span></div>
+    <div class="stat"><b>Remaining quota</b><span>{remaining_str}</span></div>
+    <div class="stat"><b>Time left</b><span>{time_left}</span></div>
+    <div class="stat"><b>Expiry date</b><span>{exp_str}</span></div>
+    <div class="stat"><b>Speed limit</b><span>{u.get("upload_kbps",0)} / {u.get("download_kbps",0)} kbps</span></div>
     </div>
-    <div class="card"><h3>Connection Config</h3>
+    <div class="card"><h3>Connection config</h3>
     <textarea readonly onclick="this.select()" style="height:60px">{html.escape(link)}</textarea>
-    <p style="color:#888;font-size:.8rem">Copy this link and paste it into your Shadowsocks client.</p>
+    <p style="color:#888;font-size:.8rem">Copy this link and import it into your Shadowsocks client.</p>
     </div>
-    <div class="card"><h3>Dedicated Subscription Link</h3>
+    <div class="card"><h3>Personal subscription link</h3>
     <code style="word-break:break-all">{html.escape(sub_url)}</code>
-    <p style="color:#888;font-size:.8rem">Stats are updated every time you open this page.</p>
+    <p style="color:#888;font-size:.8rem">Reload this page to see updated usage.</p>
     </div>
     </body></html>'''
 
@@ -1062,12 +1125,14 @@ def dashboard_html():
     <input name="password" placeholder="Password" style="width:200px">
     <label>GB <input name="quota" type="number" min="0" step="0.1" value="10" style="width:70px"></label>
     <label>Days <input name="days" type="number" min="0" value="30" style="width:60px"></label>
+    <label>Up kbps <input name="upload_kbps" type="number" min="0" value="0" style="width:80px"></label>
+    <label>Down kbps <input name="download_kbps" type="number" min="0" value="0" style="width:80px"></label>
     <button class="success">Create</button></form></div>''')
     p.append('<div class="card"><h3>Users</h3><table><thead><tr>'
-             '<th>Name</th><th>Status</th><th>Usage</th><th>Expires</th><th>Actions / Renew</th>'
+             '<th>Name</th><th>Status</th><th>Usage</th><th>Expires</th><th>Speed (kbps)</th><th>Actions / Renew</th>'
              '</tr></thead><tbody>')
     if not _users_cache:
-        p.append('<tr><td colspan="5" style="text-align:center;color:#666">No users.</td></tr>')
+        p.append('<tr><td colspan="6" style="text-align:center;color:#666">No users.</td></tr>')
     for u in all_users():
         uid = u["id"]
         used = used_of(u)
@@ -1083,15 +1148,16 @@ def dashboard_html():
         qh = f'{fmt_bytes(used)} / {fmt_bytes(q)}' if q else f'{fmt_bytes(used)} / ∞'
         nm = html.escape(u["name"])
         tok = user_token(u)
+        spd = f'{u.get("upload_kbps",0)} / {u.get("download_kbps",0)}'
         p.append(f'''<tr><td>{nm}</td><td>{st}</td><td>{qh}</td>
-        <td>{fmt_time(u["expires_at"])}</td>
+        <td>{fmt_time(u["expires_at"])}</td><td>{spd}</td>
         <td>
           <a href="/config/{uid}">config</a> ·
           <a href="/u/{tok}" target="_blank">public</a> ·
           <form method="POST" action="/reset/{uid}" style="display:inline"
           onsubmit="return confirm('Reset?')"><button style="padding:.2rem .4rem;font-size:.75rem">Reset</button></form> ·
           <form method="POST" action="/toggle/{uid}" style="display:inline">
-          <button style="padding:.2rem .4rem;font-size:.75rem">{"Disable" if u["enabled"] else "Enable"}</button></form> ·
+          <button style="padding:.2rem .4rem;font-size:.75rem">{"Off" if u["enabled"] else "On"}</button></form> ·
           <form method="POST" action="/delete/{uid}" style="display:inline"
           onsubmit="return confirm('Delete?')"><button class="danger" style="padding:.2rem .4rem;font-size:.75rem">Del</button></form>
           <form method="POST" action="/renew/{uid}" class="renew-form"
@@ -1114,21 +1180,30 @@ def config_html(u):
     sub_base = f"http://{CONFIG['public_host']}:{CONFIG['sub_port']}/u/{tok}"
     sub_url = f"http://{CONFIG['public_host']}:{CONFIG['sub_port']}/sub"
     uid = u["id"]
+    up = u.get("upload_kbps", 0)
+    down = u.get("download_kbps", 0)
     return DASH_HEAD + f'''<div class="header">
     <h1>{html.escape(u["name"])}</h1><a href="/">← Back</a></div>
     <div class="card"><h3>Link</h3>
     <textarea readonly onclick="this.select()">{link}</textarea>
     <p style="color:#888;font-size:.85rem">Pass: <code>{html.escape(u["password"])}</code></p></div>
-    <div class="card"><h3>Renew User</h3>
+    <div class="card"><h3>Speed limit</h3>
+    <form method="POST" action="/set_speed/{uid}" class="row">
+      <label>Upload kbps <input name="upload_kbps" type="number" min="0" value="{up}" style="width:100px"></label>
+      <label>Download kbps <input name="download_kbps" type="number" min="0" value="{down}" style="width:100px"></label>
+      <button>Update</button>
+    </form>
+    <p style="color:#888;font-size:.8rem">0 means unlimited. The limit is applied per user across all connections.</p>
+    </div>
+    <div class="card"><h3>Renew</h3>
     <form method="POST" action="/renew/{uid}" class="row"
           onsubmit="return confirm('Renew this user?')">
       <label>Days <input name="add_days" type="number" min="0" value="30" style="width:80px"></label>
-      <label>Gigabytes <input name="add_gb" type="number" min="0" step="0.1" value="0" style="width:80px"></label>
+      <label>GB <input name="add_gb" type="number" min="0" step="0.1" value="0" style="width:80px"></label>
       <button class="renew">Renew</button>
     </form>
     <p style="color:#888;font-size:.8rem">
-      If the user's quota or time is <b>Unlimited (0)</b>, renewal will not apply.
-      To change from unlimited to limited, create a new user or delete and recreate.
+      If quota or time is <b>unlimited (0)</b>, renewal is not applied.
     </p>
     </div>
     <div class="card"><h3>Per-user page</h3>
@@ -1298,15 +1373,23 @@ async def handle_http(reader, writer, first5):
             d = int(form.get("days", ["0"])[0] or 0)
         except ValueError:
             d = 0
+        try:
+            up = int(form.get("upload_kbps", ["0"])[0] or 0)
+        except ValueError:
+            up = 0
+        try:
+            down = int(form.get("download_kbps", ["0"])[0] or 0)
+        except ValueError:
+            down = 0
         if not name:
-            await send_response(writer, 400, "text/plain", "Name req")
+            await send_response(writer, 400, "text/plain", "Name required")
             return
         if not pwd:
             pwd = secrets.token_urlsafe(16)
         try:
-            uid = create_user(name, pwd, q, d)
+            uid = create_user(name, pwd, q, d, up, down)
         except ValueError:
-            await send_response(writer, 400, "text/plain", "Exists")
+            await send_response(writer, 400, "text/plain", "User exists")
             return
         await send_response(writer, 302, "text/plain", "", [f"Location: /config/{uid}"])
         return
@@ -1322,7 +1405,7 @@ async def handle_http(reader, writer, first5):
         if action == "config" and method == "GET":
             u = get_user(uid)
             if not u:
-                await send_response(writer, 404, "text/plain", "NF")
+                await send_response(writer, 404, "text/plain", "Not found")
                 return
             await send_response(writer, 200, "text/html", config_html(u))
             return
@@ -1360,6 +1443,18 @@ async def handle_http(reader, writer, first5):
                     bits.append(f"+{applied['gb']}GB")
                 log(f"renew #{uid} {' '.join(bits)}")
             await send_response(writer, 302, "text/plain", "", ["Location: /"])
+            return
+        if action == "set_speed" and method == "POST":
+            try:
+                up = int(form.get("upload_kbps", ["0"])[0] or 0)
+            except ValueError:
+                up = 0
+            try:
+                down = int(form.get("download_kbps", ["0"])[0] or 0)
+            except ValueError:
+                down = 0
+            update_user(uid, upload_kbps=up, download_kbps=down)
+            await send_response(writer, 302, "text/plain", "", [f"Location: /config/{uid}"])
             return
 
     await send_response(writer, 404, "text/plain", f"Not found: {path}")
@@ -1467,6 +1562,7 @@ async def handle_ss(reader, writer, initial):
         r_pipe = SSPipe(derive_subkey(user["master_key"], salt), start_nonce=2)
         quota = user["quota_bytes"]
         first_burst = [True]
+        limiter = get_user_limiter(uid)
 
         async def c2t():
             local = 0
@@ -1485,6 +1581,8 @@ async def handle_ss(reader, writer, initial):
                         reader.readexactly(cln + TAG_LEN),
                         timeout=CONFIG["idle_timeout"])
                     data = r_pipe.dec_payload(pay_enc)
+                    if limiter:
+                        await limiter.consume_upload(len(data))
                     local += len(data)
                     w_t.write(data)
                     if should_drain(w_t):
@@ -1511,6 +1609,8 @@ async def handle_ss(reader, writer, initial):
                         timeout=CONFIG["idle_timeout"])
                     if not data:
                         return
+                    if limiter:
+                        await limiter.consume_download(len(data))
                     local += len(data)
                     out = bytearray()
                     for i in range(0, len(data), MAX_PAYLOAD):
